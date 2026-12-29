@@ -28,45 +28,128 @@ function Find-ModuleCommand {
     Get-Command -Module $Module -CommandType $types -ErrorAction Ignore
 }
 
-function Get-ModuleCommand {
-    # Finds the commands of loaded, installed, or path-specified modules,
-    # sorted by noun and then verb.
+function Find-AboutFile {
+    # Returns the about_*.help.txt files of the best matching language in a folder.
+    param([string] $Folder)
+
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return }
+    $cultures = New-Object System.Collections.Generic.List[string]
+    for ($c = Get-UICulture; $c.Name; $c = $c.Parent) { $cultures.Add($c.Name) }
+    $cultures.Add('en-US')
+    $cultures.Add('en')
+
+    # Compare names here: file systems differ in case sensitivity.
+    $children = @(Get-ChildItem -LiteralPath $Folder -Directory -ErrorAction Ignore)
+    $folders = @(foreach ($culture in $cultures) { $children | Where-Object { $_.Name -eq $culture } }) + @(Get-Item -LiteralPath $Folder)
+    foreach ($candidate in $folders) {
+        $files = @(Get-ChildItem -LiteralPath $candidate.FullName -File -ErrorAction Ignore |
+                Where-Object { $_.Name -match '^about_.+\.help\.txt$' })
+        if ($files) { return $files }
+    }
+}
+
+function Get-UpdatedHelpFolder {
+    # Where PowerShell 7 saves help downloaded by Update-Help for the current user.
+    if ($PSVersionTable.PSEdition -ne 'Core') { return }
+    $data = if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+        Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell'
+    }
+    elseif ($env:XDG_DATA_HOME) { Join-Path $env:XDG_DATA_HOME 'powershell' }
+    else { Join-Path $HOME '.local/share/powershell' }
+    Join-Path $data 'Help'
+}
+
+function Find-AboutTopic {
+    # Finds the about topics a module ships or Update-Help downloaded for it.
+    # Get-Help is no use here: it does not say which module a topic is from.
+    param([string] $Module)
+
+    $updated = Get-UpdatedHelpFolder
+    $core = 'Microsoft.PowerShell.Core'
+    $sources = @(
+        if ($core -like $Module) {
+            # PowerShell's own topics are not inside any module folder.
+            @{ Name = $core; Folders = @(if ($updated) { $updated }) + $PSHOME }
+        }
+        $modules = @(Get-Module -Name $Module)
+        if (-not $modules -or [WildcardPattern]::ContainsWildcardCharacters($Module)) {
+            $modules += @(Get-Module -Name $Module -ListAvailable -ErrorAction Ignore | Sort-Object -Property Version -Descending)
+        }
+        # The loaded version comes first, else the newest one installed.
+        foreach ($group in @($modules | Group-Object -Property Name)) {
+            $info = $group.Group[0]
+            $folders = @(
+                if ($updated) {
+                    Join-Path (Join-Path $updated $info.Name) "$($info.Version)"
+                    Join-Path $updated $info.Name
+                }
+                # Some built-in modules live in $PSHOME, whose topics belong to Core.
+                if ($info.ModuleBase -and $info.ModuleBase.TrimEnd('\', '/') -ne $PSHOME.TrimEnd('\', '/')) { $info.ModuleBase }
+            )
+            @{ Name = $info.Name; Folders = $folders }
+        }
+    )
+    foreach ($source in $sources) {
+        $seen = @{}
+        foreach ($folder in $source.Folders) {
+            foreach ($file in @(Find-AboutFile -Folder $folder)) {
+                $name = $file.Name -replace '\.help\.txt$', ''
+                if ($seen.ContainsKey($name)) { continue }
+                $seen[$name] = $true
+                [pscustomobject]@{ Name = $name; ModuleName = $source.Name; Path = $file.FullName }
+            }
+        }
+    }
+}
+
+function Get-HelpItem {
+    # Lists what to browse for loaded, installed, or path-specified modules:
+    # commands sorted by noun and then verb, followed by about topics.
     param([string[]] $Module)
 
-    $resolved = foreach ($name in $Module) {
-        if (Find-ModuleCommand -Module $name) { $name; continue }
-        # Not discoverable by name: may be a path, or not on PSModulePath.
-        $imported = @(Import-Module -Name $name -Global -PassThru -ErrorAction Stop)
-        if ($imported | ForEach-Object { Find-ModuleCommand -Module $_.Name }) { $imported.Name }
-        else { Write-Warning "Module '$name' has no cmdlets or functions." }
-    }
+    $resolved = @(foreach ($name in $Module) {
+            if (Find-ModuleCommand -Module $name) { $name; continue }
+            # Not discoverable by name: may be a path, or not on PSModulePath.
+            (Import-Module -Name $name -Global -PassThru -ErrorAction Stop).Name
+        })
     # Collect only after every import: in Windows PowerShell, importing a module
     # rewrites already fetched objects of the functions it shadows.
-    $all = foreach ($name in $resolved) { Find-ModuleCommand -Module $name }
+    $commands = New-Object System.Collections.Generic.List[object]
+    $topics = New-Object System.Collections.Generic.List[object]
+    foreach ($name in $resolved) {
+        $foundCommands = @(Find-ModuleCommand -Module $name)
+        $foundTopics = @(Find-AboutTopic -Module $name)
+        if (-not $foundCommands -and -not $foundTopics) { Write-Warning "Module '$name' has no cmdlets, functions or about topics." }
+        $foundCommands | ForEach-Object { $commands.Add($_) }
+        $foundTopics | ForEach-Object { $topics.Add($_) }
+    }
     # Commands not named Verb-Noun sort by their whole name. ModuleName keeps
-    # same-named commands of different modules apart.
+    # same-named items of different modules apart.
     $noun = { if ($_.Noun) { $_.Noun } else { $_.Name } }
-    $all | Sort-Object -Property $noun, Verb, Name, ModuleName -Unique
+    $commands | Sort-Object -Property $noun, Verb, Name, ModuleName -Unique
+    $topics | Sort-Object -Property Name, ModuleName -Unique
 }
 
 function Get-QualifiedName {
-    param([System.Management.Automation.CommandInfo] $Command)
-    if ($Command.ModuleName) { "$($Command.ModuleName)\$($Command.Name)" } else { $Command.Name }
+    param([object] $Item)
+    if ($Item.ModuleName) { "$($Item.ModuleName)\$($Item.Name)" } else { $Item.Name }
 }
 
 function Split-TextLine {
-    # Cleans one line and hard-wraps whatever the help formatter left too long.
+    # Cleans one line and wraps it at a space where possible, keeping its indent.
     param([string] $Text, [int] $Width)
 
     $clean = $Text -replace "$script:Esc\[[0-9;]*[A-Za-z]", '' -replace "`t", '    ' -replace '[\x00-\x1f\x7f]', ''
     $clean = $clean.TrimEnd()
+    $indent = ' ' * [Math]::Min($clean.Length - $clean.TrimStart().Length, [int][Math]::Floor($Width / 2))
     while ($clean.Length -gt $Width) {
-        $clean.Substring(0, $Width)
-        $clean = $clean.Substring($Width)
+        $cut = $clean.LastIndexOf(' ', $Width)
+        if ($cut -lt $clean.Length - $clean.TrimStart().Length) { $cut = $Width }
+        $clean.Substring(0, $cut).TrimEnd()
+        $clean = $indent + $clean.Substring($cut).TrimStart()
     }
     $clean
 }
-
 function ConvertTo-HelpLink {
     # Reads the related links of a help object. A link has either a Uri or a Topic.
     param([object] $Help)
@@ -90,15 +173,19 @@ function ConvertTo-HelpLink {
 
 function Get-HelpPage {
     # Loads a help topic as wrapped lines. Kind (per line) drives the coloring;
-    # LinkAt (per line) is an index into Links, or -1.
-    param([string] $Name, [int] $Width)
+    # LinkAt (per line) is an index into Links, or -1. With Path, the text comes
+    # from that about file; by name, Get-Help could pick another module version.
+    param([string] $Name, [int] $Width, [string] $Path)
 
     $ProgressPreference = 'SilentlyContinue'
     $links = @()
     try {
-        $help = Get-Help -Name $Name -Full -ErrorAction Stop
-        $text = $help | Out-String -Width $Width
-        if (@($help).Count -eq 1) { $links = @(ConvertTo-HelpLink -Help $help) }
+        if ($Path) { $text = [IO.File]::ReadAllText($Path) }
+        else {
+            $help = Get-Help -Name $Name -Full -ErrorAction Stop
+            $text = $help | Out-String -Width $Width
+            if (@($help).Count -eq 1) { $links = @(ConvertTo-HelpLink -Help $help) }
+        }
     }
     catch {
         $text = "Help could not be loaded for $Name.`n`n$($_.Exception.Message)"
@@ -145,6 +232,7 @@ function Get-HelpPage {
     }
     @{ Lines = $lines; Kinds = $kinds; LinkAt = $linkAt; Links = $links }
 }
+
 #endregion
 
 #region State
@@ -191,7 +279,7 @@ function Get-PageName {
     param([hashtable] $State)
     if ($State.Topic) { return $State.Topic }
     $command = Get-SelectedCommand -State $State
-    if ($command) { Get-QualifiedName -Command $command }
+    if ($command) { Get-QualifiedName -Item $command }
 }
 
 function Get-CachedHelp {
@@ -204,7 +292,12 @@ function Get-CachedHelp {
 function Import-SelectedHelp {
     param([hashtable] $State)
     $name = Get-PageName -State $State
-    if ($name) { $State.Cache[$name] = Get-HelpPage -Name $name -Width $State.HelpWidth }
+    if ($name) {
+        $page = @{ Name = $name; Width = $State.HelpWidth }
+        $selected = Get-SelectedCommand -State $State
+        if (-not $State.Topic -and $selected -isnot [System.Management.Automation.CommandInfo]) { $page.Path = $selected.Path }
+        $State.Cache[$name] = Get-HelpPage @page
+    }
     Update-Scroll -State $State
 }
 
@@ -215,6 +308,7 @@ function Reset-HelpPage {
     $State.HelpTop = 0
     $State.LinkIndex = -1
 }
+
 function Update-Scroll {
     # Clamps the selection and both scroll offsets to valid positions.
     param([hashtable] $State)
@@ -257,8 +351,8 @@ function Select-ListItem {
 }
 
 function Select-ListCommand {
-    # Selects a command, dropping the filter if that hides it.
-    param([hashtable] $State, [System.Management.Automation.CommandInfo] $Command)
+    # Selects a command or about topic, dropping the filter if that hides it.
+    param([hashtable] $State, [object] $Command)
 
     if ([array]::IndexOf($State.Items, $Command) -lt 0) { $State.Filter = ''; $State.Items = $State.All }
     $State.Index = [Math]::Max(0, [array]::IndexOf($State.Items, $Command))
@@ -275,7 +369,7 @@ function Open-HelpLink {
             Command = $current; Topic = $State.Topic; HelpTop = $State.HelpTop; LinkIndex = $State.LinkIndex
         })
     # Prefer a listed command, and among those one from the same module.
-    $target = @($State.All | Where-Object { $_.Name -eq $link.Topic -or (Get-QualifiedName -Command $_) -eq $link.Topic })
+    $target = @($State.All | Where-Object { $_.Name -eq $link.Topic -or (Get-QualifiedName -Item $_) -eq $link.Topic })
     if ($current) { $target = @($target | Where-Object { $_.ModuleName -eq $current.ModuleName }) + $target }
     Reset-HelpPage -State $State
     if ($target) { Select-ListCommand -State $State -Command $target[0] }
@@ -458,7 +552,7 @@ function Format-BrowserFrame {
 
     # Pane headers
     $position = if ($selected) { $State.Index + 1 } else { 0 }
-    $left = Format-Cell -Text " Cmdlets $position/$($State.Items.Count)" -Width $State.ListWidth
+    $left = Format-Cell -Text " Topics $position/$($State.Items.Count)" -Width $State.ListWidth
     $right = if ($State.Topic) { $State.Topic } elseif ($selected) { $selected.Name } else { '' }
     if ($null -ne $help -and $help.Lines.Count -gt $State.BodyHeight) {
         $percent = [int][Math]::Floor(100 * ($State.HelpTop + $State.BodyHeight) / $help.Lines.Count)
@@ -497,7 +591,7 @@ function Format-BrowserFrame {
             }
         }
         elseif ($row -eq 0) {
-            $right = if (Get-PageName -State $State) { "${dim}Loading help...$reset" } else { "${dim}No cmdlets match the filter.$reset" }
+            $right = if (Get-PageName -State $State) { "${dim}Loading help...$reset" } else { "${dim}Nothing matches the filter.$reset" }
         }
         # Erase before writing: erasing after a full row would eat its last cell.
         "$left$separator$e[K$right"

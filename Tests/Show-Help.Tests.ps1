@@ -17,19 +17,19 @@ InModuleScope RageUtils {
             function PlainFrame {
                 Format-BrowserFrame -State $state | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*[A-Za-z]", '' }
             }
-            $commands = @(Get-ModuleCommand -Module Microsoft.PowerShell.Management)
+            $commands = @(Get-HelpItem -Module Microsoft.PowerShell.Management)
         }
         BeforeEach {
             $state = New-BrowserState -Title 'T' -Command $commands -Width 100 -Height 20
         }
 
         It 'reports an unknown module' {
-            { Get-ModuleCommand -Module 'No.Such.Module' } | Should -Throw
+            { Get-HelpItem -Module 'No.Such.Module' } | Should -Throw
         }
         It 'imports a module given by path' {
             $path = Join-Path $TestDrive 'ByPath.psm1'
             Set-Content $path 'function Get-ByPath { }'
-            try { (Get-ModuleCommand -Module $path).Name | Should -Be 'Get-ByPath' }
+            try { (Get-HelpItem -Module $path).Name | Should -Be 'Get-ByPath' }
             finally { Remove-Module ByPath -ErrorAction Ignore }
         }
         It 'sorts by noun, then verb, across modules' {
@@ -38,7 +38,7 @@ InModuleScope RageUtils {
             $other = Join-Path $TestDrive 'Other.psm1'
             Set-Content $other 'function New-Banana {}'
             try {
-                (Get-ModuleCommand -Module $path, $other).Name -join ' ' |
+                (Get-HelpItem -Module $path, $other).Name -join ' ' |
                     Should -Be 'Get-Apple Set-Apple New-Banana mango Get-Zebra'
             }
             finally { Remove-Module Sorted, Other -ErrorAction Ignore }
@@ -50,10 +50,10 @@ InModuleScope RageUtils {
                 $p
             }
             try {
-                $dups = @(Get-ModuleCommand -Module $paths)
+                $dups = @(Get-HelpItem -Module $paths)
                 $dups.ModuleName | Should -Be 'DupA', 'DupB'
                 # Both are loaded now, so DupB shadows DupA.
-                (Get-ModuleCommand -Module DupA, DupB).ModuleName | Should -Be 'DupA', 'DupB'
+                (Get-HelpItem -Module DupA, DupB).ModuleName | Should -Be 'DupA', 'DupB'
                 $state = New-BrowserState -Title 'T' -Command $dups -Width 100 -Height 20
                 Import-SelectedHelp -State $state
                 (PlainFrame) -join "`n" | Should -Match 'From DupA'
@@ -66,7 +66,7 @@ InModuleScope RageUtils {
             finally { Remove-Module DupA, DupB -ErrorAction Ignore }
         }
         It 'lists a command once when a module is given twice' {
-            $twice = @(Get-ModuleCommand -Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Management)
+            $twice = @(Get-HelpItem -Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Management)
             $twice.Count | Should -Be $commands.Count
         }
         It 'renders exactly one row per terminal line, none too wide, at <W>x<H>' -ForEach @(
@@ -141,7 +141,7 @@ InModuleScope RageUtils {
                 '.LINK', 'Get-Date', '.LINK', 'https://example.com/a', '#>', 'param([string] $Foo) }',
                 'function Get-Two {', '<#', '.SYNOPSIS', 'Two', '#>', '}'
             )
-            $demo = @(Get-ModuleCommand -Module $path)
+            $demo = @(Get-HelpItem -Module $path)
         }
         AfterAll { Remove-Module LinkDemo -ErrorAction Ignore }
         BeforeEach {
@@ -203,6 +203,79 @@ InModuleScope RageUtils {
             (Format-BrowserFrame -State $state) -join "`n" | Should -Match "\x1b\[1;32m-Foo\x1b\[0m <String>"
         }
 
+    }
+
+    Describe 'About topics' {
+        BeforeAll {
+            function New-AboutModule([string] $Name, [string] $Code, [hashtable] $File) {
+                $base = Join-Path $TestDrive $Name
+                $null = New-Item -ItemType Directory -Path $base -Force
+                Set-Content (Join-Path $base "$Name.psm1") $Code
+                foreach ($key in $File.Keys) {
+                    $target = Join-Path $base $key
+                    $null = New-Item -ItemType Directory -Path (Split-Path $target) -Force
+                    Set-Content $target $File[$key]
+                }
+                Join-Path $base "$Name.psm1"
+            }
+            # Keep the tests independent of help downloaded on this machine.
+            Mock Get-UpdatedHelpFolder { Join-Path $TestDrive 'Updated' }
+            Mock Get-UICulture { [cultureinfo]'fr-FR' }
+            $path = New-AboutModule 'AboutDemo' 'function Get-Zed {}' @{
+                'en-us/about_Beta.help.txt'  = 'Beta text'
+                'en-us/About_Alpha.help.txt' = 'Alpha text'
+                'en-us/other.help.txt'       = 'not a topic'
+            }
+        }
+        AfterEach { Remove-Module AboutDemo, AboutOnly, AboutFr, AboutNone -ErrorAction Ignore }
+
+        It 'lists about topics after the commands and shows their text' {
+            $items = @(Get-HelpItem -Module $path)
+            $items.Name | Should -Be 'Get-Zed', 'About_Alpha', 'about_Beta'
+            $state = New-BrowserState -Title 'T' -Command $items -Width 100 -Height 20
+            Select-ListItem -State $state -Index 2
+            Import-SelectedHelp -State $state
+            (Get-CachedHelp -State $state).Lines | Should -Contain 'Beta text'
+        }
+        It 'accepts a module that has only about topics' {
+            $only = New-AboutModule 'AboutOnly' '' @{ 'en-US/about_Only.help.txt' = 'x' }
+            (Get-HelpItem -Module $only).Name | Should -Be 'about_Only'
+        }
+        It 'prefers the user interface language' {
+            $fr = New-AboutModule 'AboutFr' '' @{ 'en-US/about_Lang.help.txt' = 'x'; 'fr/about_Lang.help.txt' = 'x' }
+            Split-Path (Split-Path (Get-HelpItem -Module $fr).Path) -Leaf | Should -Be 'fr'
+        }
+        It 'prefers updated help, without listing a topic twice' {
+            $new = Join-Path $TestDrive 'Updated/AboutDemo/en-US'
+            $null = New-Item -ItemType Directory -Path $new -Force
+            Set-Content (Join-Path $new 'about_Beta.help.txt') 'Newer'
+            $beta = @(Get-HelpItem -Module $path | Where-Object Name -EQ 'about_Beta')
+            $beta.Count | Should -Be 1
+            Get-Content $beta[0].Path | Should -Be 'Newer'
+        }
+        It 'gives topics outside any module to Microsoft.PowerShell.Core only' {
+            $root = Join-Path $TestDrive 'Updated/en-US'
+            $null = New-Item -ItemType Directory -Path $root -Force
+            Set-Content (Join-Path $root 'about_Rooted.help.txt') 'x'
+            (Get-HelpItem -Module Microsoft.PowerShell.Core).Name | Should -Contain 'about_Rooted'
+            (Get-HelpItem -Module Microsoft.PowerShell.Management).Name | Should -Not -Contain 'about_Rooted'
+        }
+        It 'warns when a module has nothing to show' {
+            $none = New-AboutModule 'AboutNone' '' @{}
+            $output = @(Get-HelpItem -Module $none 3>&1)
+            "$output" | Should -Match 'no cmdlets, functions or about topics'
+        }
+    }
+
+    Describe 'Split-TextLine' {
+        It 'wraps at spaces and keeps the indent' {
+            Split-TextLine -Text '    aaaa bbbb cccc' -Width 14 | Should -Be '    aaaa bbbb', '    cccc'
+        }
+        It 'cuts words that are too long, and always ends' {
+            $pieces = @(Split-TextLine -Text ('  ' + 'x' * 25) -Width 10)
+            ($pieces | ForEach-Object { $_.Trim() }) -join '' | Should -Be ('x' * 25)
+            @(Split-TextLine -Text ((' ' * 30) + 'y z') -Width 10)[-1] | Should -Match 'z$'
+        }
     }
 
     Describe 'Open-Url' {

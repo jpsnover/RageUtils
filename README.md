@@ -13,7 +13,8 @@ Import-Module ./RageUtils/RageUtils.psd1
 ### Show-Help
 
 Browse the help of one or more modules in a two-pane terminal UI: cmdlets on the
-left (sorted by noun, then verb), help on the right.
+left (sorted by noun, then verb, followed by any `about_*` topics), help on the
+right.
 
 ```powershell
 Show-Help -Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility

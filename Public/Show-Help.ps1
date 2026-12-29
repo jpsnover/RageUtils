@@ -5,7 +5,8 @@ function Show-Help {
 
     .DESCRIPTION
         Lists the cmdlets and functions of the modules on the left, sorted by noun
-        and then verb, and shows the full help of the selected one on the right.
+        and then verb and followed by the modules' about_* topics, and shows the
+        full help of the selected one on the right.
         Runs in any ANSI-capable terminal on Windows, Linux and macOS, and needs no
         other modules.
 
@@ -40,6 +41,12 @@ function Show-Help {
         Browses the cmdlets of both modules in one list.
 
     .EXAMPLE
+        Show-Help Microsoft.PowerShell.Core
+
+        Browses the core cmdlets and PowerShell's own about topics. If there are no
+        topics, run Update-Help first.
+
+    .EXAMPLE
         Show-Help ./MyModule/MyModule.psd1
 
         Imports a module from disk and browses its help.
@@ -61,8 +68,8 @@ function Show-Help {
         throw 'Show-Help needs an interactive terminal; input or output is redirected.'
     }
 
-    $commands = @(Get-ModuleCommand -Module $Module)
-    if (-not $commands) { throw "No cmdlets or functions found in: $($Module -join ', ')" }
+    $commands = @(Get-HelpItem -Module $Module)
+    if (-not $commands) { throw "No cmdlets, functions or about topics found in: $($Module -join ', ')" }
 
     $state = New-BrowserState -Title "Show-Help: $($Module -join ', ')" -Command $commands -Width ([Console]::WindowWidth) -Height ([Console]::WindowHeight)
     # Load the first topic before taking over the screen, because Windows

@@ -160,6 +160,8 @@ function Read-TerminalInput {
         return
     }
 
+    # A window resize also ends the wait for input, with no key to read.
+    if (-not [Console]::KeyAvailable) { return }
     $keys = New-Object System.Collections.Generic.List[ConsoleKeyInfo]
     do {
         while ([Console]::KeyAvailable) { $keys.Add([Console]::ReadKey($true)) }
