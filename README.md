@@ -20,6 +20,7 @@ Show-Help -Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility
 ```
 
 Use the arrow keys to move, Tab to switch panes, `/` to filter and `q` to quit.
+Click a related link to open it (or use `n`/`p` and Enter); Backspace goes back.
 See `Get-Help Show-Help` for all keys.
 
 ## Adding a cmdlet

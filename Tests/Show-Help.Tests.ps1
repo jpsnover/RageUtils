@@ -122,4 +122,112 @@ InModuleScope RageUtils {
             $state.Quit = $false; Send C ([char]3) $true; $state.Quit | Should -BeTrue
         }
     }
+
+    Describe 'Links and parameters' {
+        BeforeAll {
+            function Send([ConsoleKey] $Key, [char] $Char = 0) {
+                Invoke-BrowserKey -State $state -Key ([ConsoleKeyInfo]::new($Char, $Key, $false, $false, $false))
+            }
+            function ClickLink([string] $Text) {
+                $page = Get-CachedHelp -State $state
+                $line = $page.Lines.IndexOf("    $Text")
+                $state.HelpTop = $line
+                Update-Scroll -State $state
+                Invoke-BrowserMouse -State $state -Action Click -X ($state.ListWidth + 3 + 5) -Y ($line - $state.HelpTop + 2)
+            }
+            $path = Join-Path $TestDrive 'LinkDemo.psm1'
+            Set-Content $path @(
+                'function Get-One {', '<#', '.SYNOPSIS', 'One', '.PARAMETER Foo', 'Not a name: -Bar', '.LINK', 'Get-Two',
+                '.LINK', 'Get-Date', '.LINK', 'https://example.com/a', '#>', 'param([string] $Foo) }',
+                'function Get-Two {', '<#', '.SYNOPSIS', 'Two', '#>', '}'
+            )
+            $demo = @(Get-ModuleCommand -Module $path)
+        }
+        AfterAll { Remove-Module LinkDemo -ErrorAction Ignore }
+        BeforeEach {
+            $state = New-BrowserState -Title 'T' -Command $demo -Width 100 -Height 20
+            Import-SelectedHelp -State $state
+            Mock Open-Url { "Opened $Url" }
+        }
+
+        It 'selects a listed command, and Backspace returns' {
+            ClickLink 'Get-Two'
+            (Get-SelectedCommand -State $state).Name | Should -Be 'Get-Two'
+            Send Backspace
+            (Get-SelectedCommand -State $state).Name | Should -Be 'Get-One'
+        }
+        It 'drops a filter that hides the target' {
+            Set-BrowserFilter -State $state -Filter 'One'
+            ClickLink 'Get-Two'
+            (Get-SelectedCommand -State $state).Name | Should -Be 'Get-Two'
+            $state.Filter | Should -Be ''
+        }
+        It 'shows a topic that is not in the list, and leaves it when the list is clicked' {
+            ClickLink 'Get-Date'
+            $state.Topic | Should -Be 'Get-Date'
+            Import-SelectedHelp -State $state
+            (Get-CachedHelp -State $state).Lines -join "`n" | Should -Match 'Get-Date'
+            Invoke-BrowserMouse -State $state -Action Click -X 2 -Y 2
+            $state.Topic | Should -BeNullOrEmpty
+        }
+        It 'opens web links in the browser' {
+            ClickLink 'https://example.com/a'
+            Should -Invoke Open-Url -Times 1 -Exactly -ParameterFilter { $Url -eq 'https://example.com/a' }
+            $state.Status | Should -Match 'Opened'
+        }
+        It 'ignores clicks beside a link' {
+            Invoke-BrowserMouse -State $state -Action Click -X 99 -Y 3
+            $state.History.Count | Should -Be 0
+        }
+        It 'follows links from the keyboard' {
+            Send N 'n'
+            Send Enter
+            (Get-SelectedCommand -State $state).Name | Should -Be 'Get-Two'
+            Send Backspace
+            Send P 'p'
+            Send Enter
+            Should -Invoke Open-Url -Times 1 -Exactly
+        }
+        It 'keeps a wrapped link clickable on every line' {
+            Set-BrowserSize -State $state -Width 40 -Height 12
+            Import-SelectedHelp -State $state
+            $page = Get-CachedHelp -State $state
+            @($page.LinkAt | Where-Object { $_ -eq 2 }).Count | Should -BeGreaterThan 1
+        }
+        It 'colors parameter names only' {
+            $page = Get-CachedHelp -State $state
+            $names = for ($i = 0; $i -lt $page.Lines.Count; $i++) { if ($page.Kinds[$i] -eq 'Parameter') { $page.Lines[$i].Trim() } }
+            $names | Should -Be '-Foo <String>', '<CommonParameters>'
+            $state.HelpTop = $page.Lines.IndexOf('PARAMETERS')
+            Update-Scroll -State $state
+            (Format-BrowserFrame -State $state) -join "`n" | Should -Match "\x1b\[1;32m-Foo\x1b\[0m <String>"
+        }
+
+    }
+
+    Describe 'Open-Url' {
+        It 'refuses <_>' -ForEach 'file:///etc/passwd', 'calc.exe', 'ms-settings:' {
+            Mock Start-Process { }
+            Open-Url -Url $_ | Should -Match 'Not a web link'
+            Should -Invoke Start-Process -Times 0 -Exactly
+        }
+    }
+
+    Describe 'ConvertFrom-KeySequence' {
+        BeforeAll {
+            function Keys([string] $Text) {
+                [ConsoleKeyInfo[]]@($Text.ToCharArray() | ForEach-Object { [ConsoleKeyInfo]::new($_, 'A', $false, $false, $false) })
+            }
+            $e = [string][char]27
+        }
+        It 'decodes clicks and wheel turns between keys' {
+            $events = @(ConvertFrom-KeySequence -Key (Keys "a$e[<0;5;7M$e[<0;5;7m[<64;1;2M$e[<65;1;2Mb"))
+            $events.Kind | Should -Be 'Key', 'Mouse', 'Mouse', 'Mouse', 'Key'
+            $events[1].X, $events[1].Y | Should -Be 4, 6
+            $events[1..3].Action | Should -Be 'Click', 'WheelUp', 'WheelDown'
+        }
+        It 'passes ordinary brackets and Esc through' {
+            @(ConvertFrom-KeySequence -Key (Keys "$e[<x")).Count | Should -Be 4
+        }
+    }
 }

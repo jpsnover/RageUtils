@@ -15,8 +15,15 @@ function Show-Help {
           Home/End            Jump to the start or end
           Tab, Left/Right     Switch between the list and the help
           Enter               Go to the help
+          n/p                 Highlight the next or previous related link
+          Enter               Open the highlighted link
+          Backspace           Go back after following a link
           /                   Filter the list (Enter keeps it, Esc clears it)
           q, Esc, Ctrl+C      Quit (Esc clears an active filter first)
+
+        Mouse: click a cmdlet to select it or a related link to open it, and use
+        the wheel to scroll. Links to web pages open in the default browser. Most
+        terminals still select text while Shift is held down.
 
     .PARAMETER Module
         One or more names of loaded or installed modules, or paths to them. A module

@@ -67,23 +67,84 @@ function Split-TextLine {
     $clean
 }
 
-function Get-CommandHelpLine {
-    param([System.Management.Automation.CommandInfo] $Command, [int] $Width)
+function ConvertTo-HelpLink {
+    # Reads the related links of a help object. A link has either a Uri or a Topic.
+    param([object] $Help)
 
-    $ProgressPreference = 'SilentlyContinue'
-    # Qualify the name so a same-named command elsewhere cannot win.
-    $name = Get-QualifiedName -Command $Command
-    try {
-        $text = Get-Help -Name $name -Full -ErrorAction Stop | Out-String -Width $Width
-    }
-    catch {
-        $text = "Help could not be loaded for $name.`n`n$($_.Exception.Message)"
-    }
-    foreach ($line in ($text.Trim("`r", "`n") -split '\r?\n')) {
-        Split-TextLine -Text $line -Width $Width
+    $related = if ($Help) { $Help.PSObject.Properties['relatedLinks'] }
+    $entries = if ($related -and $related.Value) { $related.Value.PSObject.Properties['navigationLink'] }
+    if (-not $entries) { return }
+    foreach ($entry in @($entries.Value)) {
+        if (-not $entry) { continue }
+        $parts = foreach ($name in 'linkText', 'uri') {
+            $property = $entry.PSObject.Properties[$name]
+            if ($property -and "$($property.Value)".Trim()) { "$($property.Value)".Trim() }
+        }
+        if (-not $parts) { continue }
+        $text = $parts -join ' '
+        # Comment-based help may put the address in the text.
+        if ($text -match 'https?://\S+') { @{ Text = $text; Uri = $Matches[0]; Topic = $null } }
+        else { @{ Text = @($parts)[0]; Uri = $null; Topic = @($parts)[0] } }
     }
 }
 
+function Get-HelpPage {
+    # Loads a help topic as wrapped lines. Kind (per line) drives the coloring;
+    # LinkAt (per line) is an index into Links, or -1.
+    param([string] $Name, [int] $Width)
+
+    $ProgressPreference = 'SilentlyContinue'
+    $links = @()
+    try {
+        $help = Get-Help -Name $Name -Full -ErrorAction Stop
+        $text = $help | Out-String -Width $Width
+        if (@($help).Count -eq 1) { $links = @(ConvertTo-HelpLink -Help $help) }
+    }
+    catch {
+        $text = "Help could not be loaded for $Name.`n`n$($_.Exception.Message)"
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $kinds = New-Object System.Collections.Generic.List[string]
+    $linkAt = New-Object System.Collections.Generic.List[int]
+    $source = @(foreach ($line in ($text.Trim("`r", "`n") -split '\r?\n')) { Split-TextLine -Text $line -Width $Width })
+
+    # Replace the rendered links with our own, so each line's target is known.
+    # Some help has links but no such section; it then goes at the end.
+    $linkHeading = 'RELATED LINKS'
+    $insertAt = -1
+    $resumeAt = $source.Count
+    if ($links) {
+        $insertAt = [array]::LastIndexOf($source, $linkHeading)
+        if ($insertAt -lt 0) { $insertAt = $source.Count }
+        for ($i = $insertAt + 1; $i -lt $source.Count; $i++) {
+            if ($source[$i] -match '^\S') { $resumeAt = $i; break }
+        }
+    }
+
+    $section = ''
+    for ($i = 0; $i -le $source.Count; $i++) {
+        if ($i -eq $insertAt) {
+            if ($i -gt 0 -and $source[$i - 1]) { $lines.Add(''); $kinds.Add(''); $linkAt.Add(-1) }
+            $lines.Add($linkHeading); $kinds.Add('Heading'); $linkAt.Add(-1)
+            for ($n = 0; $n -lt $links.Count; $n++) {
+                foreach ($piece in (Split-TextLine -Text $links[$n].Text -Width ($Width - 4))) {
+                    $lines.Add("    $piece"); $kinds.Add('Link'); $linkAt.Add($n)
+                }
+            }
+            if ($resumeAt -lt $source.Count) { $lines.Add(''); $kinds.Add(''); $linkAt.Add(-1) }
+            $i = $resumeAt
+        }
+        if ($i -ge $source.Count) { break }
+
+        $kind = ''
+        # Section headings (NAME, SYNOPSIS, ...) are unindented capitals.
+        if ($source[$i] -cmatch '^\p{Lu}[\p{Lu} ]+$') { $kind = 'Heading'; $section = $source[$i] }
+        elseif ($section -eq 'PARAMETERS' -and $source[$i] -match '^ {4}(-\w|<CommonParameters>)') { $kind = 'Parameter' }
+        $lines.Add($source[$i]); $kinds.Add($kind); $linkAt.Add(-1)
+    }
+    @{ Lines = $lines; Kinds = $kinds; LinkAt = $linkAt; Links = $links }
+}
 #endregion
 
 #region State
@@ -95,7 +156,10 @@ function New-BrowserState {
         Title = $Title; All = $Command; Items = $Command
         Index = 0; ListTop = 0; HelpTop = 0
         Focus = 'List'; Filter = ''; Filtering = $false
-        Quit = $false; Cache = @{}
+        Quit = $false; Cache = @{}; Status = ''
+        Topic = $null      # help topic shown instead of the selected command's
+        LinkIndex = -1     # link highlighted with the keyboard
+        History = New-Object System.Collections.Stack
         ShowModule = @($Command | Select-Object -ExpandProperty ModuleName -Unique).Count -gt 1
         Width = 0; Height = 0; ListWidth = 0; HelpWidth = 0; BodyHeight = 0
     }
@@ -122,26 +186,35 @@ function Get-SelectedCommand {
     if ($State.Items.Count) { $State.Items[$State.Index] }
 }
 
-function Get-CachedHelp {
-    # Returns the lines array, or $null when not loaded yet.
+function Get-PageName {
+    # Name of the help topic the right pane shows, or $null.
     param([hashtable] $State)
+    if ($State.Topic) { return $State.Topic }
     $command = Get-SelectedCommand -State $State
-    if ($command) {
-        $key = Get-QualifiedName -Command $command
-        if ($State.Cache.ContainsKey($key)) { , $State.Cache[$key] }
-    }
+    if ($command) { Get-QualifiedName -Command $command }
+}
+
+function Get-CachedHelp {
+    # Returns the page to show, or $null when it is not loaded yet.
+    param([hashtable] $State)
+    $name = Get-PageName -State $State
+    if ($name) { $State.Cache[$name] }
 }
 
 function Import-SelectedHelp {
     param([hashtable] $State)
-    $command = Get-SelectedCommand -State $State
-    if ($command) {
-        $key = Get-QualifiedName -Command $command
-        $State.Cache[$key] = @(Get-CommandHelpLine -Command $command -Width $State.HelpWidth)
-    }
+    $name = Get-PageName -State $State
+    if ($name) { $State.Cache[$name] = Get-HelpPage -Name $name -Width $State.HelpWidth }
     Update-Scroll -State $State
 }
 
+function Reset-HelpPage {
+    # Shows the selected command's help from the top.
+    param([hashtable] $State)
+    $State.Topic = $null
+    $State.HelpTop = 0
+    $State.LinkIndex = -1
+}
 function Update-Scroll {
     # Clamps the selection and both scroll offsets to valid positions.
     param([hashtable] $State)
@@ -155,7 +228,7 @@ function Update-Scroll {
 
     $help = Get-CachedHelp -State $State
     if ($null -ne $help) {
-        $State.HelpTop = [Math]::Max(0, [Math]::Min($State.HelpTop, $help.Count - $body))
+        $State.HelpTop = [Math]::Max(0, [Math]::Min($State.HelpTop, $help.Lines.Count - $body))
     }
 }
 
@@ -169,14 +242,120 @@ function Set-BrowserFilter {
         })
     # Stay on the same command when it is still listed.
     $State.Index = if ($before) { [Math]::Max(0, [array]::IndexOf($State.Items, $before)) } else { 0 }
-    if ((Get-SelectedCommand -State $State) -ne $before) { $State.HelpTop = 0 }
+    if ((Get-SelectedCommand -State $State) -ne $before) { Reset-HelpPage -State $State; $State.History.Clear() }
     Update-Scroll -State $State
+}
+
+function Select-ListItem {
+    # Moves the selection the way a user does, which ends any link navigation.
+    param([hashtable] $State, [int] $Index)
+
+    $before = $State.Index
+    $State.Index = $Index
+    Update-Scroll -State $State
+    if ($State.Index -ne $before) { Reset-HelpPage -State $State; $State.History.Clear() }
+}
+
+function Select-ListCommand {
+    # Selects a command, dropping the filter if that hides it.
+    param([hashtable] $State, [System.Management.Automation.CommandInfo] $Command)
+
+    if ([array]::IndexOf($State.Items, $Command) -lt 0) { $State.Filter = ''; $State.Items = $State.All }
+    $State.Index = [Math]::Max(0, [array]::IndexOf($State.Items, $Command))
+}
+
+function Open-HelpLink {
+    param([hashtable] $State, [int] $Index)
+
+    $link = (Get-CachedHelp -State $State).Links[$Index]
+    if ($link.Uri) { $State.Status = Open-Url -Url $link.Uri; return }
+
+    $current = Get-SelectedCommand -State $State
+    $State.History.Push(@{
+            Command = $current; Topic = $State.Topic; HelpTop = $State.HelpTop; LinkIndex = $State.LinkIndex
+        })
+    # Prefer a listed command, and among those one from the same module.
+    $target = @($State.All | Where-Object { $_.Name -eq $link.Topic -or (Get-QualifiedName -Command $_) -eq $link.Topic })
+    if ($current) { $target = @($target | Where-Object { $_.ModuleName -eq $current.ModuleName }) + $target }
+    Reset-HelpPage -State $State
+    if ($target) { Select-ListCommand -State $State -Command $target[0] }
+    else { $State.Topic = $link.Topic }
+    $State.Focus = 'Help'
+    Update-Scroll -State $State
+}
+
+function Undo-HelpLink {
+    # Goes back to where the last link was followed.
+    param([hashtable] $State)
+
+    if (-not $State.History.Count) { return }
+    $entry = $State.History.Pop()
+    if ($entry.Command) { Select-ListCommand -State $State -Command $entry.Command }
+    $State.Topic = $entry.Topic
+    $State.HelpTop = $entry.HelpTop
+    $State.LinkIndex = $entry.LinkIndex
+    Update-Scroll -State $State
+}
+
+function Step-HelpLink {
+    # Highlights the next or previous link and scrolls it into view.
+    param([hashtable] $State, [int] $Step)
+
+    $help = Get-CachedHelp -State $State
+    if ($null -eq $help -or -not $help.Links.Count) { $State.Status = 'No links on this page'; return }
+    $count = $help.Links.Count
+    $State.LinkIndex = if ($State.LinkIndex -lt 0 -and $Step -lt 0) { $count - 1 }
+    else { ($State.LinkIndex + $Step + $count) % $count }
+    $State.Focus = 'Help'
+    $line = $help.LinkAt.IndexOf($State.LinkIndex)
+    if ($line -lt $State.HelpTop -or $line -ge $State.HelpTop + $State.BodyHeight) {
+        $State.HelpTop = $line - [int][Math]::Floor($State.BodyHeight / 2)
+    }
+    Update-Scroll -State $State
+}
+
+function Invoke-BrowserMouse {
+    # Applies a click or wheel turn at a zero-based window position.
+    param([hashtable] $State, [string] $Action, [int] $X, [int] $Y)
+
+    $State.Status = ''
+    $row = $Y - 2                                            # below title and headers
+    $helpColumn = $X - $State.ListWidth - 3
+    if ($Action -ne 'Click') {
+        $move = if ($Action -eq 'WheelUp') { -3 } else { 3 }
+        if ($helpColumn -ge 0) { $State.HelpTop += $move; Update-Scroll -State $State }
+        else { Select-ListItem -State $State -Index ($State.Index + $move) }
+        return
+    }
+    if ($row -lt 0 -or $row -ge $State.BodyHeight) { return }
+
+    $State.Filtering = $false
+    if ($X -lt $State.ListWidth) {
+        $State.Focus = 'List'
+        $item = $State.ListTop + $row
+        if ($item -ge $State.Items.Count) { return }
+        # Clicking the selected command also leaves a topic opened from it.
+        if ($State.Topic) { Reset-HelpPage -State $State; $State.History.Clear() }
+        Select-ListItem -State $State -Index $item
+    }
+    elseif ($helpColumn -ge 0) {
+        $State.Focus = 'Help'
+        $help = Get-CachedHelp -State $State
+        $line = $State.HelpTop + $row
+        if ($null -eq $help -or $line -ge $help.Lines.Count) { return }
+        $link = $help.LinkAt[$line]
+        if ($link -ge 0 -and $helpColumn -ge 4 -and $helpColumn -lt $help.Lines[$line].Length) {
+            $State.LinkIndex = $link
+            Open-HelpLink -State $State -Index $link
+        }
+    }
 }
 
 function Invoke-BrowserKey {
     # Applies one key press to the state.
     param([hashtable] $State, [ConsoleKeyInfo] $Key)
 
+    $State.Status = ''
     $control = ($Key.Modifiers -band [ConsoleModifiers]::Control) -ne 0
     if ($control -and $Key.Key -eq 'C') { $State.Quit = $true; return }
 
@@ -201,6 +380,8 @@ function Invoke-BrowserKey {
     switch -CaseSensitive ([string]$Key.KeyChar) {
         'q' { $State.Quit = $true; return }
         '/' { $State.Filtering = $true; $State.Focus = 'List'; return }
+        'n' { Step-HelpLink -State $State -Step 1; return }
+        'p' { Step-HelpLink -State $State -Step -1; return }
     }
 
     $move = 0
@@ -210,7 +391,14 @@ function Invoke-BrowserKey {
             return
         }
         'Tab' { $State.Focus = if ($State.Focus -eq 'List') { 'Help' } else { 'List' }; return }
-        'Enter' { $State.Focus = 'Help'; return }
+        'Enter' {
+            if ($State.Focus -eq 'Help' -and $State.LinkIndex -ge 0 -and (Get-CachedHelp -State $State)) {
+                Open-HelpLink -State $State -Index $State.LinkIndex
+            }
+            $State.Focus = 'Help'
+            return
+        }
+        'Backspace' { Undo-HelpLink -State $State; return }
         'RightArrow' { $State.Focus = 'Help'; return }
         'LeftArrow' { $State.Focus = 'List'; return }
         'UpArrow' { $move = -1 }
@@ -230,10 +418,7 @@ function Invoke-BrowserKey {
         if ($null -ne (Get-CachedHelp -State $State)) { $State.HelpTop += $move }
     }
     else {
-        $before = $State.Index
-        $State.Index += $move
-        Update-Scroll -State $State
-        if ($State.Index -ne $before) { $State.HelpTop = 0 }
+        Select-ListItem -State $State -Index ($State.Index + $move)
     }
     Update-Scroll -State $State
 }
@@ -274,12 +459,12 @@ function Format-BrowserFrame {
     # Pane headers
     $position = if ($selected) { $State.Index + 1 } else { 0 }
     $left = Format-Cell -Text " Cmdlets $position/$($State.Items.Count)" -Width $State.ListWidth
-    $right = if ($selected) { $selected.Name } else { '' }
-    if ($null -ne $help -and $help.Count -gt $State.BodyHeight) {
-        $percent = [int][Math]::Floor(100 * ($State.HelpTop + $State.BodyHeight) / $help.Count)
+    $right = if ($State.Topic) { $State.Topic } elseif ($selected) { $selected.Name } else { '' }
+    if ($null -ne $help -and $help.Lines.Count -gt $State.BodyHeight) {
+        $percent = [int][Math]::Floor(100 * ($State.HelpTop + $State.BodyHeight) / $help.Lines.Count)
         $right += "  ($percent%)"
     }
-    if ($selected -and $State.ShowModule) { $right += "  $($selected.ModuleName)" }
+    if ($selected -and $State.ShowModule -and -not $State.Topic) { $right += "  $($selected.ModuleName)" }
     $right = Format-Cell -Text $right -Width $State.HelpWidth
     $leftStyle, $rightStyle = if ($listFocused) { $active, $dim } else { $dim, $active }
     "$leftStyle$left$reset$separator$rightStyle$right$reset"
@@ -299,12 +484,20 @@ function Format-BrowserFrame {
         $right = ''
         if ($null -ne $help) {
             $line = $State.HelpTop + $row
-            if ($line -lt $help.Count) { $right = $help[$line] }
-            # Section headings (NAME, SYNOPSIS, ...) are unindented capitals.
-            if ($right -cmatch '^\p{Lu}[\p{Lu} ]+$') { $right = "$e[1;33m$right$reset" }
+            if ($line -lt $help.Lines.Count) {
+                $right = $help.Lines[$line]
+                switch ($help.Kinds[$line]) {
+                    'Heading' { $right = "$e[1;33m$right$reset" }
+                    'Parameter' { $right = $right -replace '^ {4}(-[\w-]+|<\w+>)', "    $e[1;32m`$1$reset" }
+                    'Link' {
+                        $style = if ($help.LinkAt[$line] -eq $State.LinkIndex) { "$e[7;4;94m" } else { "$e[4;94m" }
+                        $right = "    $style$($right.Substring(4))$reset"
+                    }
+                }
+            }
         }
         elseif ($row -eq 0) {
-            $right = if ($selected) { "${dim}Loading help...$reset" } else { "${dim}No cmdlets match the filter.$reset" }
+            $right = if (Get-PageName -State $State) { "${dim}Loading help...$reset" } else { "${dim}No cmdlets match the filter.$reset" }
         }
         # Erase before writing: erasing after a full row would eat its last cell.
         "$left$separator$e[K$right"
@@ -312,8 +505,9 @@ function Format-BrowserFrame {
 
     # Footer
     $footer = if ($State.Filtering) { " Filter: $($State.Filter)_   Enter keep  Esc clear" }
+    elseif ($State.Status) { " $($State.Status)" }
     else {
-        $keys = ' Up/Down move  Tab switch pane  PgUp/PgDn page  / filter  q quit'
+        $keys = ' Arrows move  Tab pane  n/p link  Enter open  Bksp back  / filter  q quit'
         if ($State.Filter) { " [$($State.Filter)]$keys" } else { $keys }
     }
     "$e[7m" + (Format-Cell -Text $footer -Width $State.Width) + $reset
@@ -347,18 +541,19 @@ function Start-Browser {
         [Console]::TreatControlCAsInput = $true
         # Alternate screen, hidden cursor, no auto-wrap (clips over-wide text).
         [Console]::Out.Write("$e[?1049h$e[?25l$e[?7l$e[2J")
+        Enable-TerminalInput
 
         while (-not $State.Quit) {
             Write-BrowserFrame -State $State
 
             # Load help only once keys stop arriving, so held arrows stay quick.
-            if (-not [Console]::KeyAvailable -and (Get-SelectedCommand -State $State) -and
+            if (-not (Test-TerminalInput) -and (Get-PageName -State $State) -and
                 $null -eq (Get-CachedHelp -State $State)) {
                 Import-SelectedHelp -State $State
                 continue
             }
 
-            while (-not [Console]::KeyAvailable) {
+            while (-not (Test-TerminalInput)) {
                 if ([Console]::WindowWidth -ne $State.Width -or [Console]::WindowHeight -ne $State.Height) { break }
                 Start-Sleep -Milliseconds 20
             }
@@ -366,12 +561,15 @@ function Start-Browser {
                 Set-BrowserSize -State $State -Width ([Console]::WindowWidth) -Height ([Console]::WindowHeight)
                 [Console]::Out.Write("$e[2J")
             }
-            while ([Console]::KeyAvailable -and -not $State.Quit) {
-                Invoke-BrowserKey -State $State -Key ([Console]::ReadKey($true))
+            foreach ($item in @(Read-TerminalInput)) {
+                if ($State.Quit) { break }
+                if ($item.Kind -eq 'Key') { Invoke-BrowserKey -State $State -Key $item.Key }
+                else { Invoke-BrowserMouse -State $State -Action $item.Action -X $item.X -Y $item.Y }
             }
         }
     }
     finally {
+        Disable-TerminalInput
         [Console]::Out.Write("$e[0m$e[?7h$e[?25h$e[?1049l")
         [Console]::Out.Flush()
         [Console]::TreatControlCAsInput = $oldControlC
