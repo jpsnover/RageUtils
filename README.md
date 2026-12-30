@@ -29,3 +29,7 @@ See `Get-Help Show-Help` for all keys.
 1. Create `Public/Verb-Noun.ps1` containing the function `Verb-Noun`. Helpers go in `Private/`.
 2. Add it to `FunctionsToExport` in `RageUtils.psd1`.
 3. Add tests in `Tests/` and run `Invoke-Pester`.
+
+## License
+
+[MIT](LICENSE)
